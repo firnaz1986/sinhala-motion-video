@@ -1,0 +1,33 @@
+name: Render Sinhala Motion Video
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-video:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg, Sinhala Fonts & Python packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-core
+          pip install edge-tts playwright
+          playwright install chromium --with-deps
+
+      - name: Generate Sinhala Motion Video
+        run: python generate.py
+
+      - name: Upload output.mp4
+        uses: actions/upload-artifact@v4
+        with:
+          name: sinhala-motion-video
+          path: output.mp4
+          retention-days: 3
