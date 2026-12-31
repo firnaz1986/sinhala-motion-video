@@ -22,7 +22,10 @@ def get_audio_duration(filename: str) -> float:
 
 
 def generate_tts_and_timings(text: str):
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    client = genai.Client(
+        api_key=os.environ["GEMINI_API_KEY"],
+        http_options={"api_version": "v1beta"},
+    )
     prompt = (
         "Read the following Sinhala text clearly, naturally, and expressively "
         f"at a steady narration pace:\n\n{text}"
