@@ -2,31 +2,15 @@ import asyncio
 import json
 import os
 import subprocess
-import edge_tts
+import wave
+from google import genai
+from google.genai import types
 from playwright.async_api import async_playwright
 
-VOICE = "si-LK-ThiliniNeural"  # Change to "si-LK-SameeraNeural" for male voice
-FPS = 30
+VOICE_NAME = "Aoede"  # Options: "Aoede", "Kore" (female) | "Puck", "Charon" (male)
+FPS = 24
 WIDTH = 1920
 HEIGHT = 1080
-
-
-async def generate_tts_and_timings(text: str):
-    communicate = edge_tts.Communicate(text, VOICE, boundary="WordBoundary")
-    word_timings = []
-    with open("narration.mp3", "wb") as audio_file:
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_file.write(chunk["data"])
-            elif chunk["type"] == "WordBoundary":
-                start_sec = chunk["offset"] / 10_000_000
-                dur_sec = chunk["duration"] / 10_000_000
-                word_timings.append({
-                    "word": chunk["text"],
-                    "start": start_sec,
-                    "end": start_sec + dur_sec,
-                })
-    return word_timings
 
 
 def get_audio_duration(filename: str) -> float:
@@ -37,10 +21,58 @@ def get_audio_duration(filename: str) -> float:
     return float(subprocess.check_output(cmd).decode().strip())
 
 
+def generate_tts_and_timings(text: str):
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    prompt = (
+        "Read the following Sinhala text clearly, naturally, and expressively "
+        f"at a steady narration pace:\n\n{text}"
+    )
+
+    response = client.models.generate_content(
+        model="gemini-2.5-flash-preview-tts",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_modalities=["AUDIO"],
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                        voice_name=VOICE_NAME
+                    )
+                )
+            ),
+        ),
+    )
+
+    pcm_data = response.candidates[0].content.parts[0].inline_data.data
+    with wave.open("narration.wav", "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(pcm_data)
+
+    total_duration = get_audio_duration("narration.wav")
+    words = text.split()
+    total_weight = sum(len(w) + 1.5 for w in words) or 1
+
+    word_timings = []
+    current_time = 0.0
+    for w in words:
+        dur = ((len(w) + 1.5) / total_weight) * total_duration
+        word_timings.append({
+            "word": w,
+            "start": current_time,
+            "end": current_time + dur,
+        })
+        current_time += dur
+
+    return word_timings, total_duration
+
+
 def build_html(words_data):
-    spans = []
-    for i, item in enumerate(words_data):
-        spans.append(f'<span class="word" id="w-{i}">{item["word"]}</span>')
+    spans = [
+        f'<span class="word" id="w-{i}">{item["word"]}</span>'
+        for i, item in enumerate(words_data)
+    ]
     words_html = " ".join(spans)
     timings_json = json.dumps(words_data, ensure_ascii=False)
 
@@ -133,16 +165,28 @@ async def render_video():
     with open("script.txt", "r", encoding="utf-8") as f:
         text = f.read().strip()
 
-    print("1. Generating Sinhala speech & word timings...")
-    timings = await generate_tts_and_timings(text)
-    duration = get_audio_duration("narration.mp3") + 0.6
+    print("1. Generating Sinhala speech with Gemini 2.5 Flash TTS...")
+    timings, audio_dur = generate_tts_and_timings(text)
+    duration = audio_dur + 0.6
     total_frames = int(duration * FPS)
 
     with open("scene.html", "w", encoding="utf-8") as f:
         f.write(build_html(timings))
 
-    os.makedirs("frames", exist_ok=True)
-    print(f"2. Rendering {total_frames} motion frames...")
+    print(f"2. Streaming {total_frames} frames directly into FFmpeg...")
+    ffmpeg_cmd = [
+        "ffmpeg", "-y",
+        "-f", "image2pipe",
+        "-vcodec", "mjpeg",
+        "-framerate", str(FPS),
+        "-i", "-",
+        "-i", "narration.wav",
+        "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k",
+        "-shortest",
+        "output.mp4"
+    ]
+    ffmpeg_proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
 
     async with async_playwright() as p:
         browser = await p.chromium.launch()
@@ -153,24 +197,17 @@ async def render_video():
         for frame in range(total_frames):
             t = frame / FPS
             await page.evaluate(f"window.setTime({t})")
-            await page.screenshot(path=f"frames/frame_{frame:05d}.png")
+            img_bytes = await page.screenshot(type="jpeg", quality=92)
+            ffmpeg_proc.stdin.write(img_bytes)
 
         await browser.close()
 
-    print("3. Combining frames & audio with FFmpeg...")
-    subprocess.run([
-        "ffmpeg", "-y",
-        "-framerate", str(FPS),
-        "-i", "frames/frame_%05d.png",
-        "-i", "narration.mp3",
-        "-c:v", "libx264", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k",
-        "-shortest",
-        "output.mp4"
-    ], check=True)
+    ffmpeg_proc.stdin.close()
+    ffmpeg_proc.wait()
+    if ffmpeg_proc.returncode != 0:
+        raise RuntimeError("FFmpeg encoding failed.")
     print("Done! Saved output.mp4")
 
 
 if __name__ == "__main__":
     asyncio.run(render_video())
- 
