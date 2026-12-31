@@ -182,8 +182,7 @@ async def render_video():
 
     print("1. Generating Sinhala speech with Gemini 2.5 Flash TTS...")
     timings, audio_dur = generate_tts_and_timings(text)
-    duration = audio_dur + 0.6
-    total_frames = int(duration * FPS)
+    total_frames = int(audio_dur * FPS) + 2
 
     with open("scene.html", "w", encoding="utf-8") as f:
         f.write(build_html(timings))
@@ -206,29 +205,32 @@ async def render_video():
         stderr=subprocess.PIPE,
     )
 
-    try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch()
-            page = await browser.new_page(viewport={"width": WIDTH, "height": HEIGHT})
-            await page.goto(f"file://{os.path.abspath('scene.html')}", wait_until="networkidle")
-            await page.evaluate("document.fonts.ready")
+    async with async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(viewport={"width": WIDTH, "height": HEIGHT})
+        await page.goto(f"file://{os.path.abspath('scene.html')}", wait_until="networkidle")
+        await page.evaluate("document.fonts.ready")
 
-            for frame in range(total_frames):
-                t = frame / FPS
-                await page.evaluate(f"window.setTime({t})")
-                img_bytes = await page.screenshot(type="jpeg", quality=92)
+        for frame in range(total_frames):
+            t = frame / FPS
+            await page.evaluate(f"window.setTime({t})")
+            img_bytes = await page.screenshot(type="jpeg", quality=92)
+            try:
                 ffmpeg_proc.stdin.write(img_bytes)
+            except BrokenPipeError:
+                break
 
-            await browser.close()
+        await browser.close()
 
+    try:
         ffmpeg_proc.stdin.close()
-        stderr_output = ffmpeg_proc.stderr.read().decode("utf-8", errors="replace")
-        ffmpeg_proc.wait()
-        if ffmpeg_proc.returncode != 0:
-            raise RuntimeError(f"FFmpeg failed:\n{stderr_output}")
     except BrokenPipeError:
-        stderr_output = ffmpeg_proc.stderr.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"FFmpeg closed pipe early:\n{stderr_output}")
+        pass
+
+    stderr_output = ffmpeg_proc.stderr.read().decode("utf-8", errors="replace")
+    ffmpeg_proc.wait()
+    if ffmpeg_proc.returncode != 0:
+        raise RuntimeError(f"FFmpeg failed:\n{stderr_output}")
 
     print("Done! Saved output.mp4")
 
