@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import subprocess
@@ -46,7 +47,16 @@ def generate_tts_and_timings(text: str):
         ),
     )
 
-    pcm_data = response.candidates[0].content.parts[0].inline_data.data
+    part = response.candidates[0].content.parts[0]
+    raw_audio = part.inline_data.data
+    if isinstance(raw_audio, str):
+        pcm_data = base64.b64decode(raw_audio)
+    else:
+        pcm_data = raw_audio
+
+    if not pcm_data:
+        raise RuntimeError("Gemini TTS returned empty audio bytes.")
+
     with wave.open("narration.wav", "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
@@ -54,6 +64,8 @@ def generate_tts_and_timings(text: str):
         wf.writeframes(pcm_data)
 
     total_duration = get_audio_duration("narration.wav")
+    print(f"Generated narration.wav ({total_duration:.2f}s, {len(pcm_data)} bytes)")
+
     words = text.split()
     total_weight = sum(len(w) + 1.5 for w in words) or 1
 
@@ -179,36 +191,45 @@ async def render_video():
     print(f"2. Streaming {total_frames} frames directly into FFmpeg...")
     ffmpeg_cmd = [
         "ffmpeg", "-y",
-        "-f", "image2pipe",
-        "-vcodec", "mjpeg",
+        "-f", "mjpeg",
         "-framerate", str(FPS),
-        "-i", "-",
+        "-i", "pipe:0",
         "-i", "narration.wav",
         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k",
         "-shortest",
         "output.mp4"
     ]
-    ffmpeg_proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+    ffmpeg_proc = subprocess.Popen(
+        ffmpeg_cmd,
+        stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
 
-    async with async_playwright() as p:
-        browser = await p.chromium.launch()
-        page = await browser.new_page(viewport={"width": WIDTH, "height": HEIGHT})
-        await page.goto(f"file://{os.path.abspath('scene.html')}", wait_until="networkidle")
-        await page.evaluate("document.fonts.ready")
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch()
+            page = await browser.new_page(viewport={"width": WIDTH, "height": HEIGHT})
+            await page.goto(f"file://{os.path.abspath('scene.html')}", wait_until="networkidle")
+            await page.evaluate("document.fonts.ready")
 
-        for frame in range(total_frames):
-            t = frame / FPS
-            await page.evaluate(f"window.setTime({t})")
-            img_bytes = await page.screenshot(type="jpeg", quality=92)
-            ffmpeg_proc.stdin.write(img_bytes)
+            for frame in range(total_frames):
+                t = frame / FPS
+                await page.evaluate(f"window.setTime({t})")
+                img_bytes = await page.screenshot(type="jpeg", quality=92)
+                ffmpeg_proc.stdin.write(img_bytes)
 
-        await browser.close()
+            await browser.close()
 
-    ffmpeg_proc.stdin.close()
-    ffmpeg_proc.wait()
-    if ffmpeg_proc.returncode != 0:
-        raise RuntimeError("FFmpeg encoding failed.")
+        ffmpeg_proc.stdin.close()
+        stderr_output = ffmpeg_proc.stderr.read().decode("utf-8", errors="replace")
+        ffmpeg_proc.wait()
+        if ffmpeg_proc.returncode != 0:
+            raise RuntimeError(f"FFmpeg failed:\n{stderr_output}")
+    except BrokenPipeError:
+        stderr_output = ffmpeg_proc.stderr.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"FFmpeg closed pipe early:\n{stderr_output}")
+
     print("Done! Saved output.mp4")
 
 
