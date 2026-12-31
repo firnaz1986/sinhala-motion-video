@@ -2,6 +2,9 @@ name: Render Sinhala Motion Video
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - "script.txt"
 
 jobs:
   build-video:
@@ -19,10 +22,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg fonts-noto-core
-          pip install edge-tts playwright
+          pip install google-genai playwright
           playwright install chromium --with-deps
 
       - name: Generate Sinhala Motion Video
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python generate.py
 
       - name: Upload output.mp4
